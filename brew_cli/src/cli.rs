@@ -181,7 +181,10 @@ mod tests {
     #[test]
     fn list_accepts_all_flag() {
         let cli = Cli::try_parse_from(["b", "list", "--all"]).unwrap();
-        assert!(matches!(cli.command, super::Commands::List { all: true }));
+        assert!(matches!(
+            cli.command,
+            super::Commands::List { all: true, .. }
+        ));
     }
 
     #[test]
@@ -221,9 +224,43 @@ mod tests {
     }
 
     #[test]
-    fn upgrade_casks_conflicts_with_explicit_packages() {
-        let result = Cli::try_parse_from(["b", "upgrade", "--casks", "cask:zed"]);
-        assert!(result.is_err());
+    fn upgrade_cask_accepts_names_like_homebrew() {
+        let cli = Cli::try_parse_from(["b", "upgrade", "--cask", "zed"]).unwrap();
+        let super::Commands::Upgrade {
+            formulas, casks, ..
+        } = cli.command
+        else {
+            panic!("expected upgrade command");
+        };
+        assert!(casks);
+        assert_eq!(formulas, ["zed"]);
+        assert!(Cli::try_parse_from(["b", "upgrade", "--cask", "--formula"]).is_err());
+    }
+
+    #[test]
+    fn homebrew_flags_parse() {
+        for args in [
+            &["b", "install", "--formula", "-f", "--overwrite", "jq"][..],
+            &["b", "install", "--cask", "--no-quarantine", "zed"],
+            &["b", "uninstall", "--force", "--ignore-dependencies", "jq"],
+            &["b", "uninstall", "--cask", "--zap", "zed"],
+            &["b", "upgrade", "--formula", "--greedy"],
+            &["b", "reinstall", "jq"],
+            &["b", "outdated", "--formula", "--json=v2"],
+            &["b", "list", "--formula", "-1", "--versions"],
+            &["b", "ls", "--cask"],
+            &["b", "info", "--json=v2", "--installed"],
+            &["b", "info", "--json", "jq", "wget"],
+            &["b", "deps", "--installed", "--tree"],
+            &["b", "uses", "--installed", "--recursive", "zlib"],
+            &["b", "leaves", "-r"],
+            &["b", "autoremove", "--dry-run"],
+            &["b", "analytics", "off"],
+            &["b", "shellenv", "zsh"],
+        ] {
+            let result = Cli::try_parse_from(args);
+            assert!(result.is_ok(), "{args:?}: {:?}", result.err());
+        }
     }
 
     #[test]
@@ -295,16 +332,35 @@ pub enum Commands {
         no_link: bool,
         #[arg(long, short = 's')]
         build_from_source: bool,
+        #[command(flatten)]
+        homebrew: HomebrewInstallFlags,
+    },
+    /// Uninstall and install packages again
+    Reinstall {
+        #[arg(required = true, num_args = 1..)]
+        formulas: Vec<String>,
+        /// Treat all given names as casks
+        #[arg(long, visible_alias = "casks")]
+        cask: bool,
+        #[command(flatten)]
+        homebrew: HomebrewInstallFlags,
     },
     Bundle {
         #[command(subcommand)]
         command: Option<BundleCommands>,
     },
     Upgrade {
-        #[arg(conflicts_with = "casks", num_args = 0..)]
+        #[arg(num_args = 0..)]
         formulas: Vec<String>,
-        #[arg(long)]
+        /// Only casks (all outdated casks, or the casks named); --formula
+        /// limits it to formulas
+        #[arg(long, visible_alias = "cask", conflicts_with = "formula")]
         casks: bool,
+        #[command(flatten)]
+        homebrew: HomebrewInstallFlags,
+        /// Accepted for Homebrew compatibility
+        #[arg(long, short = 'g', hide = true)]
+        greedy: bool,
     },
     Search {
         #[arg(required = true, num_args = 1..)]
@@ -320,17 +376,165 @@ pub enum Commands {
         cleanup: bool,
         #[arg(long)]
         keep_data: bool,
+        /// Treat all given names as casks
+        #[arg(long, visible_alias = "casks", conflicts_with = "formula")]
+        cask: bool,
+        /// Accepted for Homebrew compatibility (names are formulas by default)
+        #[arg(long, visible_alias = "formulae", hide = true)]
+        formula: bool,
+        /// Accepted for Homebrew compatibility
+        #[arg(long, short = 'f', hide = true)]
+        force: bool,
+        /// Accepted for Homebrew compatibility
+        #[arg(long, hide = true)]
+        zap: bool,
+        /// Accepted for Homebrew compatibility
+        #[arg(long, hide = true)]
+        ignore_dependencies: bool,
     },
     Cleanup {
-        #[arg(long)]
+        #[arg(long, short = 'n')]
         dry_run: bool,
     },
+    /// Uninstall dependencies no installed package needs (same as cleanup)
+    Autoremove {
+        #[arg(long, short = 'n')]
+        dry_run: bool,
+    },
+    #[command(visible_alias = "ls")]
     List {
+        /// Installed packages to list the files of; fails if any is missing
+        names: Vec<String>,
+        /// Include dependencies (Homebrew always does, and so does b when
+        /// output is not a terminal or a Homebrew flag is given)
         #[arg(long)]
         all: bool,
+        /// Only formulas
+        #[arg(long, visible_alias = "formulae", conflicts_with = "cask")]
+        formula: bool,
+        /// Only casks
+        #[arg(long, visible_alias = "casks")]
+        cask: bool,
+        /// One name per line
+        #[arg(short = '1')]
+        one_per_line: bool,
+        /// Print each name with its installed version
+        #[arg(long)]
+        versions: bool,
+        /// Print tap formulas with their tap (user/tap/name)
+        #[arg(long)]
+        full_name: bool,
+        /// Only pinned formulas (b has none)
+        #[arg(long)]
+        pinned: bool,
+        /// Accepted for Homebrew compatibility
+        #[arg(short = 'l', hide = true)]
+        long: bool,
     },
     Info {
-        formula: String,
+        #[arg(num_args = 0..)]
+        formulas: Vec<String>,
+        /// Print JSON (v1 or v2) as Homebrew does
+        #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "v1")]
+        json: Option<String>,
+        /// With --json, all installed packages
+        #[arg(long)]
+        installed: bool,
+        /// Only formulas
+        #[arg(long, visible_alias = "formulae", conflicts_with = "cask")]
+        formula: bool,
+        /// Only casks
+        #[arg(long, visible_alias = "casks")]
+        cask: bool,
+    },
+    /// Show the dependencies of installed formulas
+    Deps {
+        #[arg(num_args = 0..)]
+        formulas: Vec<String>,
+        /// Every installed formula's dependencies
+        #[arg(long)]
+        installed: bool,
+        /// Only direct dependencies
+        #[arg(long, short = '1')]
+        direct: bool,
+        /// Show as a tree
+        #[arg(long)]
+        tree: bool,
+        /// With several formulas, all their dependencies instead of the shared ones
+        #[arg(long)]
+        union: bool,
+        /// Accepted for Homebrew compatibility (b only knows installed dependencies)
+        #[arg(long, hide = true)]
+        include_build: bool,
+        #[arg(long, hide = true)]
+        include_test: bool,
+        #[arg(long, hide = true)]
+        include_optional: bool,
+        #[arg(long, hide = true)]
+        topological: bool,
+        #[arg(long, visible_alias = "formulae", hide = true)]
+        formula: bool,
+        #[arg(long, hide = true)]
+        full_name: bool,
+    },
+    /// Show installed formulas that depend on the given ones
+    Uses {
+        #[arg(required = true, num_args = 1..)]
+        formulas: Vec<String>,
+        /// Only installed formulas (always the case in b)
+        #[arg(long)]
+        installed: bool,
+        /// Also indirect dependents
+        #[arg(long)]
+        recursive: bool,
+        #[arg(long, hide = true)]
+        include_build: bool,
+        #[arg(long, hide = true)]
+        include_test: bool,
+        #[arg(long, hide = true)]
+        include_optional: bool,
+        #[arg(long, visible_alias = "formulae", hide = true)]
+        formula: bool,
+    },
+    /// Installed formulas that no other installed formula depends on
+    Leaves {
+        /// Only those installed on request
+        #[arg(long, short = 'r', conflicts_with = "installed_as_dependency")]
+        installed_on_request: bool,
+        /// Only those installed as dependencies
+        #[arg(long, short = 'p')]
+        installed_as_dependency: bool,
+    },
+    /// Homebrew's analytics settings; b collects no analytics
+    Analytics {
+        #[arg(value_parser = ["on", "off", "state", "regenerate-uuid"])]
+        action: Option<String>,
+    },
+    /// Print shell commands that put this prefix on PATH, like `brew shellenv`
+    Shellenv {
+        shell: Option<String>,
+    },
+    #[command(name = "__prefix", hide = true)]
+    PrefixQuery {
+        formulas: Vec<String>,
+        #[arg(long)]
+        installed: bool,
+    },
+    #[command(name = "__cellar", hide = true)]
+    CellarQuery {
+        formulas: Vec<String>,
+    },
+    #[command(name = "__repository", hide = true)]
+    RepositoryQuery {
+        taps: Vec<String>,
+    },
+    #[command(name = "__cache", hide = true)]
+    CacheQuery {
+        formulas: Vec<String>,
+    },
+    #[command(name = "__caskroom", hide = true)]
+    CaskroomQuery {
+        casks: Vec<String>,
     },
     Doctor {
         #[arg(long)]
@@ -381,9 +585,56 @@ pub enum Commands {
     },
     Outdated {
         /// Output as JSON
-        #[arg(long, conflicts_with_all = ["quiet", "verbose"])]
-        json: bool,
+        #[arg(
+            long,
+            conflicts_with_all = ["quiet", "verbose"],
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "v1"
+        )]
+        json: Option<String>,
+        /// Only formulas
+        #[arg(long, visible_alias = "formulae", conflicts_with = "cask")]
+        formula: bool,
+        /// Only casks
+        #[arg(long, visible_alias = "casks")]
+        cask: bool,
+        /// Accepted for Homebrew compatibility
+        #[arg(long, short = 'g', hide = true)]
+        greedy: bool,
+        /// Accepted for Homebrew compatibility
+        #[arg(long, hide = true)]
+        fetch_head: bool,
     },
+}
+
+/// Install flags Homebrew scripts pass that change nothing in b.
+#[derive(clap::Args, Debug, Default, Clone)]
+pub struct HomebrewInstallFlags {
+    /// Accepted for Homebrew compatibility (names are formulas by default)
+    #[arg(long, visible_alias = "formulae", hide = true)]
+    pub formula: bool,
+    /// Accepted for Homebrew compatibility
+    #[arg(long, short = 'f', hide = true)]
+    pub force: bool,
+    /// Accepted for Homebrew compatibility
+    #[arg(long, hide = true)]
+    pub overwrite: bool,
+    /// Accepted for Homebrew compatibility
+    #[arg(long, hide = true)]
+    pub no_quarantine: bool,
+    /// Accepted for Homebrew compatibility
+    #[arg(long, hide = true)]
+    pub adopt: bool,
+    /// Accepted for Homebrew compatibility
+    #[arg(long, hide = true)]
+    pub force_bottle: bool,
+    /// Accepted for Homebrew compatibility
+    #[arg(long, hide = true)]
+    pub display_times: bool,
+    /// Accepted for Homebrew compatibility
+    #[arg(long, short = 'd', hide = true)]
+    pub debug: bool,
 }
 
 #[derive(Subcommand)]

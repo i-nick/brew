@@ -7,21 +7,18 @@ use crate::utils::{normalize_formula_name, resolve_installed_name};
 pub async fn execute(
     installer: &mut brew_io::Installer,
     formulas: Vec<String>,
-    casks_only: bool,
+    kind: crate::compat::Kind,
     ui: &mut StdUi,
 ) -> Result<(), brew_core::Error> {
+    let casks_only = kind == crate::compat::Kind::Cask;
     installer.clear_api_cache()?;
 
     let (mut outdated, warnings, skipped) = if formulas.is_empty() {
         let (outdated, warnings) = installer.check_outdated().await?;
-        let filtered = if casks_only {
-            outdated
-                .into_iter()
-                .filter(|pkg| pkg.name.starts_with("cask:"))
-                .collect()
-        } else {
-            outdated
-        };
+        let filtered = outdated
+            .into_iter()
+            .filter(|pkg| kind.matches(&pkg.name))
+            .collect();
         (filtered, warnings, Vec::new())
     } else {
         collect_selected_outdated(installer, formulas).await?
@@ -301,7 +298,7 @@ end
         execute(
             &mut installer,
             vec!["hashicorp/tap/terraform".to_string()],
-            false,
+            crate::compat::Kind::Any,
             &mut ui,
         )
         .await
@@ -388,9 +385,14 @@ end
 
         let mut installer = make_installer(&root, &prefix, &second_server);
         let mut ui = Ui::new();
-        execute(&mut installer, Vec::new(), false, &mut ui)
-            .await
-            .unwrap();
+        execute(
+            &mut installer,
+            Vec::new(),
+            crate::compat::Kind::Any,
+            &mut ui,
+        )
+        .await
+        .unwrap();
 
         let installed = installer.get_installed("jq").unwrap();
         assert_eq!(installed.version, "2.0.0");
@@ -452,9 +454,14 @@ end
 
         let mut installer = make_installer(&root, &prefix, &second_server);
         let mut ui = Ui::new();
-        execute(&mut installer, Vec::new(), false, &mut ui)
-            .await
-            .unwrap();
+        execute(
+            &mut installer,
+            Vec::new(),
+            crate::compat::Kind::Any,
+            &mut ui,
+        )
+        .await
+        .unwrap();
 
         for name in packages {
             assert_eq!(installer.get_installed(name).unwrap().version, "2.0.0");

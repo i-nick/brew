@@ -105,12 +105,44 @@ fn list_and_info_read_existing_metadata_without_changing_the_installation() {
     let _read_only = ReadOnly::new(&[&root, &db_dir, &db_path]);
     let before = snapshot(&root);
 
+    // Piped, `list` prints what Homebrew's does: every installed name.
     let listed = success(&query(&root, &prefix, &["list"]));
-    assert!(listed.contains("git 2.50.0"));
-    assert!(listed.contains("hashicorp/tap/terraform 1.10.0"));
-    assert!(!listed.contains("gettext"));
-    let all = success(&query(&root, &prefix, &["list", "--all"]));
-    assert!(all.contains("gettext 0.24"));
+    assert_eq!(listed, "gettext\ngit\nterraform\n");
+    let versions = success(&query(
+        &root,
+        &prefix,
+        &["list", "--versions", "--full-name"],
+    ));
+    assert!(versions.contains("git 2.50.0\n"));
+    assert!(versions.contains("hashicorp/tap/terraform 1.10.0\n"));
+    assert!(versions.contains("gettext 0.24\n"));
+    let formulas = success(&query(&root, &prefix, &["list", "--formula"]));
+    assert_eq!(formulas, listed);
+    // Named: an installed check by exit status.
+    let named = query(&root, &prefix, &["list", "--formula", "git", "terraform"]);
+    assert!(named.status.success(), "{named:?}");
+    let missing_named = query(&root, &prefix, &["list", "--formula", "git", "missing"]);
+    assert!(!missing_named.status.success());
+    let named_versions = success(&query(&root, &prefix, &["list", "--versions", "git"]));
+    assert_eq!(named_versions, "git 2.50.0\n");
+
+    // Path queries and leaves.
+    let prefix_out = success(&query(&root, &prefix, &["--prefix"]));
+    assert_eq!(prefix_out.trim(), prefix.display().to_string());
+    let opt = success(&query(&root, &prefix, &["--prefix", "git"]));
+    assert_eq!(opt.trim(), prefix.join("opt/git").display().to_string());
+    assert!(success(&query(&root, &prefix, &["--prefix", "--installed", "git"])).len() > 1);
+    assert!(
+        !query(&root, &prefix, &["--prefix", "--installed", "missing"])
+            .status
+            .success()
+    );
+    let cellar = success(&query(&root, &prefix, &["--cellar"]));
+    assert_eq!(cellar.trim(), prefix.join("Cellar").display().to_string());
+    let leaves = success(&query(&root, &prefix, &["leaves"]));
+    assert_eq!(leaves, "gettext\ngit\nterraform\n");
+    let on_request = success(&query(&root, &prefix, &["leaves", "-r"]));
+    assert_eq!(on_request, "git\nterraform\n");
     let info = success(&query(&root, &prefix, &["info", "git"]));
     assert!(info.contains("git") && info.contains("2.50.0"));
     assert!(info.contains(&"a".repeat(12)));

@@ -452,6 +452,18 @@ impl ApiClient {
             return self.get_tap_formula(&spec).await;
         }
 
+        let body = self.get_core_formula_body(name).await?;
+        serde_json::from_str(&body).map_err(Error::network("failed to parse formula JSON"))
+    }
+
+    /// A homebrew/core formula's API JSON as served, every field included.
+    /// It has the shape `brew info --json` prints for the formula.
+    pub async fn get_formula_json(&self, name: &str) -> Result<serde_json::Value, Error> {
+        let body = self.get_core_formula_body(name).await?;
+        serde_json::from_str(&body).map_err(Error::network("failed to parse formula JSON"))
+    }
+
+    async fn get_core_formula_body(&self, name: &str) -> Result<String, Error> {
         let url = format!("{}/{}.json", self.base_url, name);
 
         let body = match self.cached_get(&url).await? {
@@ -484,14 +496,15 @@ impl ApiClient {
                     .await
                     .map_err(Error::network("failed to read response body"))?;
 
-                let formula = serde_json::from_str(&body)
+                // Only cache a body that parses, as before.
+                serde_json::from_str::<serde_json::Value>(&body)
                     .map_err(Error::network("failed to parse formula JSON"))?;
                 self.store_response_in_cache(&url, etag, last_modified, &body);
-                return Ok(formula);
+                return Ok(body);
             }
         };
 
-        serde_json::from_str(&body).map_err(Error::network("failed to parse formula JSON"))
+        Ok(body)
     }
 
     pub async fn get_all_formulas_raw(&self) -> Result<String, Error> {

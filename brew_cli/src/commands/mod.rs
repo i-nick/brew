@@ -1,6 +1,7 @@
 pub mod bundle;
 pub mod cleanup;
 pub mod completion;
+pub mod deps;
 pub mod doctor;
 pub mod gc;
 pub mod info;
@@ -9,6 +10,7 @@ pub mod install;
 pub mod list;
 pub mod outdated;
 pub mod prefetch;
+pub mod reinstall;
 pub mod reset;
 pub mod run;
 pub mod search;
