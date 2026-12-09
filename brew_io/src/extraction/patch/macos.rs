@@ -181,8 +181,14 @@ fn patch_macho_binary_strings(path: &Path, new_prefix: &str) -> Result<(), Error
                     None | Some(0) | Some(b'/')
                 )
             {
+                // Pad the shorter prefix with '/' so "/opt/homebrew/Cellar/x"
+                // becomes "/opt/brew/////Cellar/x", the same path. NUL padding
+                // would cut C strings down to "/opt/brew" and put NULs inside
+                // Rust strings (which are not NUL-terminated); shifting the
+                // rest of the string would move the neighbouring literals that
+                // Rust packs right after it.
                 contents[i..i + new_bytes.len()].copy_from_slice(new_bytes);
-                contents[i + new_bytes.len()..i + old_bytes.len()].fill(0);
+                contents[i + new_bytes.len()..i + old_bytes.len()].fill(b'/');
                 patched = true;
             }
             i += 1;
@@ -697,6 +703,30 @@ mod tests {
 
         assert!(patched_str.contains(new_prefix));
         assert!(!patched_str.contains(old_prefix));
+    }
+
+    #[test]
+    fn patch_macho_binary_strings_keeps_path_after_shorter_prefix() {
+        let tmp = TempDir::new().unwrap();
+        let test_file = tmp.path().join("test_binary");
+
+        let mut contents = Vec::new();
+        contents.extend_from_slice(b"\xfe\xed\xfa\xcf");
+        contents.extend_from_slice(b"/opt/homebrew/Cellar/gcc/1.0/libexec/gcc/\0");
+        contents.extend_from_slice(b"--prefix=/opt/homebrew/Cellar/a --with=/opt/homebrew/opt/b\0");
+        contents.extend_from_slice(b"/opt/homebrew\0end\0");
+        fs::write(&test_file, &contents).unwrap();
+
+        patch_macho_binary_strings(&test_file, "/opt/brew").unwrap();
+
+        let mut expected = Vec::new();
+        expected.extend_from_slice(b"\xfe\xed\xfa\xcf");
+        expected.extend_from_slice(b"/opt/brew/////Cellar/gcc/1.0/libexec/gcc/\0");
+        expected.extend_from_slice(b"--prefix=/opt/brew/////Cellar/a --with=/opt/brew/////opt/b\0");
+        expected.extend_from_slice(b"/opt/brew////\0end\0");
+        let patched = fs::read(&test_file).unwrap();
+        assert_eq!(patched.len(), contents.len(), "file size must not change");
+        assert_eq!(patched, expected);
     }
 
     #[test]
