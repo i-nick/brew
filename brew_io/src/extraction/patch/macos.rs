@@ -116,9 +116,70 @@ fn patch_text_file_strings(path: &Path, new_prefix: &str, new_cellar: &str) -> R
     Ok(())
 }
 
+/// The paths upstream's `@@HOMEBREW_*@@` placeholders stand for in bottles
+/// built for Apple Silicon. Placeholders are shorter than these paths.
+const UPSTREAM_PLACEHOLDERS: &[(&[u8], &[u8])] = &[
+    (b"@@HOMEBREW_CELLAR@@", b"/opt/homebrew/Cellar"),
+    (b"@@HOMEBREW_PREFIX@@", b"/opt/homebrew"),
+    (b"@@HOMEBREW_REPOSITORY@@", b"/opt/homebrew"),
+    (b"@@HOMEBREW_LIBRARY@@", b"/opt/homebrew/Library"),
+];
+
+fn replace_bytes(contents: &[u8], from: &[u8], to: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(contents.len());
+    let mut rest = contents;
+    let mut found = false;
+    while let Some(at) = rest.windows(from.len()).position(|w| w == from) {
+        out.extend_from_slice(&rest[..at]);
+        out.extend_from_slice(to);
+        rest = &rest[at + from.len()..];
+        found = true;
+    }
+    out.extend_from_slice(rest);
+    found.then_some(out)
+}
+
+/// A file that is neither Mach-O nor text (has a NUL in its first 8 KiB) but
+/// holds `@@HOMEBREW_` placeholders. Upstream's text relocation sometimes
+/// treats binaries such as mingw-w64's COFF `.o` and `.a` files as text, so
+/// each placeholder in the bottle is shorter than the path it replaced and
+/// every offset after it is off. Such files need the path put back at its
+/// original length.
+fn is_binary_with_placeholders(path: &Path) -> bool {
+    use std::io::Read as _;
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 8192];
+    let Ok(n) = file.read(&mut head) else {
+        return false;
+    };
+    if !head[..n].contains(&0) {
+        return false;
+    }
+    let mut contents = head[..n].to_vec();
+    if file.read_to_end(&mut contents).is_err() {
+        return false;
+    }
+    contents.windows(11).any(|w| w == b"@@HOMEBREW_")
+}
+
 /// Patch hardcoded Homebrew paths in Mach-O binary data sections.
 /// This handles paths like /opt/homebrew/opt/git/libexec/git-core that are baked into binaries.
+#[cfg(test)]
 fn patch_macho_binary_strings(path: &Path, new_prefix: &str) -> Result<(), Error> {
+    patch_binary_strings(path, new_prefix, false)
+}
+
+/// Patch a binary file. With `restore_placeholders`, `@@HOMEBREW_*@@`
+/// placeholders are first replaced by the upstream paths they stand for, which
+/// restores the file's original length, and those paths are then relocated
+/// in place like any other.
+fn patch_binary_strings(
+    path: &Path,
+    new_prefix: &str,
+    restore_placeholders: bool,
+) -> Result<(), Error> {
     use std::io::{Read as _, Write as _};
     use std::os::unix::fs::PermissionsExt;
 
@@ -140,6 +201,15 @@ fn patch_macho_binary_strings(path: &Path, new_prefix: &str) -> Result<(), Error
 
     let original_contents = contents.clone();
     let mut patched = false;
+
+    if restore_placeholders {
+        for (placeholder, upstream) in UPSTREAM_PLACEHOLDERS {
+            if let Some(restored) = replace_bytes(&contents, placeholder, upstream) {
+                contents = restored;
+                patched = true;
+            }
+        }
+    }
 
     for old_prefix in UPSTREAM_BOTTLE_PREFIXES {
         if old_prefix == &new_prefix {
@@ -213,18 +283,22 @@ fn patch_macho_binary_strings(path: &Path, new_prefix: &str) -> Result<(), Error
         fs::set_permissions(path, metadata.permissions())
             .map_err(Error::store("failed to restore permissions after patching"))?;
 
-        match std::process::Command::new("codesign")
-            .args(["--force", "--sign", "-", &path.to_string_lossy()])
-            .output()
-        {
-            Ok(output) if !output.status.success() => {
+        // Only Mach-O files carry a code signature.
+        let codesign = (!restore_placeholders).then(|| {
+            std::process::Command::new("codesign")
+                .args(["--force", "--sign", "-", &path.to_string_lossy()])
+                .output()
+        });
+        match codesign {
+            None => {}
+            Some(Ok(output)) if !output.status.success() => {
                 warn!(
                     path = %path.display(),
                     error = %String::from_utf8_lossy(&output.stderr),
                     "failed to re-sign patched file"
                 );
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 warn!(
                     path = %path.display(),
                     error = %e,
@@ -350,17 +424,32 @@ pub fn patch_homebrew_placeholders(
     let patch_failures = AtomicUsize::new(0);
     let first_patch_error: Arc<Mutex<Option<Error>>> = Arc::new(Mutex::new(None));
 
-    // First pass: patch binary strings in Mach-O files
-    macho_files.par_iter().for_each(|path| {
-        if let Err(e) = patch_macho_binary_strings(path, &prefix_str) {
-            patch_failures.fetch_add(1, Ordering::Relaxed);
-            if let Ok(mut guard) = first_patch_error.lock()
-                && guard.is_none()
-            {
-                *guard = Some(e);
+    // Non-Mach-O binaries that upstream relocated as text (see
+    // is_binary_with_placeholders).
+    let placeholder_binaries: Vec<PathBuf> = all_files
+        .par_iter()
+        .filter(|path| !is_macho_file(path) && is_binary_with_placeholders(path))
+        .cloned()
+        .collect();
+
+    // First pass: patch binary strings in Mach-O files and placeholder binaries
+    let binaries = macho_files
+        .iter()
+        .map(|path| (path, false))
+        .chain(placeholder_binaries.iter().map(|path| (path, true)))
+        .collect::<Vec<_>>();
+    binaries
+        .par_iter()
+        .for_each(|(path, restore_placeholders)| {
+            if let Err(e) = patch_binary_strings(path, &prefix_str, *restore_placeholders) {
+                patch_failures.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut guard) = first_patch_error.lock()
+                    && guard.is_none()
+                {
+                    *guard = Some(e);
+                }
             }
-        }
-    });
+        });
 
     if let Ok(mut guard) = first_patch_error.lock()
         && let Some(e) = guard.take()
@@ -727,6 +816,43 @@ mod tests {
         let patched = fs::read(&test_file).unwrap();
         assert_eq!(patched.len(), contents.len(), "file size must not change");
         assert_eq!(patched, expected);
+    }
+
+    #[test]
+    fn binary_placeholders_are_restored_at_original_length() {
+        let tmp = TempDir::new().unwrap();
+        let obj = tmp.path().join("dllcrt2.o");
+
+        // A COFF object that upstream relocated as text: the 20-byte cellar
+        // path became a 19-byte placeholder.
+        let mut contents = Vec::new();
+        contents.extend_from_slice(b"\x64\x86\x18\0");
+        contents.extend_from_slice(b"@@HOMEBREW_CELLAR@@/mingw-w64/1.0/src/crt.c\0");
+        contents.extend_from_slice(b"@@HOMEBREW_PREFIX@@/include\0tail");
+        fs::write(&obj, &contents).unwrap();
+        assert!(is_binary_with_placeholders(&obj));
+
+        patch_binary_strings(&obj, "/opt/brew", true).unwrap();
+
+        let mut expected = Vec::new();
+        expected.extend_from_slice(b"\x64\x86\x18\0");
+        expected.extend_from_slice(b"/opt/brew/////Cellar/mingw-w64/1.0/src/crt.c\0");
+        expected.extend_from_slice(b"/opt/brew/////include\0tail");
+        assert_eq!(fs::read(&obj).unwrap(), expected);
+        // Back to the original size: the cellar placeholder is 1 byte shorter
+        // than its path, the prefix placeholder 6 bytes longer.
+        assert_eq!(expected.len(), contents.len() + 1 - 6);
+    }
+
+    #[test]
+    fn text_files_and_plain_binaries_are_not_placeholder_binaries() {
+        let tmp = TempDir::new().unwrap();
+        let text = tmp.path().join("foo.pc");
+        fs::write(&text, b"prefix=@@HOMEBREW_PREFIX@@\n").unwrap();
+        let plain = tmp.path().join("data.bin");
+        fs::write(&plain, b"\0\x01binary").unwrap();
+        assert!(!is_binary_with_placeholders(&text));
+        assert!(!is_binary_with_placeholders(&plain));
     }
 
     #[test]
