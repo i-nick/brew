@@ -6,6 +6,7 @@ use futures::future::join_all;
 use tracing::warn;
 
 use crate::storage::db::{InstalledKeg, StoreRef};
+use crate::storage::store::is_source_build_key;
 
 use super::{Installer, LinkFormulaRequest};
 
@@ -357,6 +358,10 @@ impl Installer {
 /// Refcount each store key should have. Formula kegs always hold a ref; cask
 /// kegs only do when they were extracted into the store (DMG and raw-binary
 /// casks record their download sha256 as `store_key` but never populate it).
+/// The store refs the installed kegs should hold. A bottled formula always
+/// holds one. A cask holds one only if it was extracted into the store, and a
+/// formula built from source never has a store entry, so neither is counted
+/// unless its entry exists.
 fn expected_store_refcounts<'a>(
     installed: &'a [InstalledKeg],
     disk_store_set: &HashSet<&str>,
@@ -364,7 +369,8 @@ fn expected_store_refcounts<'a>(
     let mut map = HashMap::new();
     for keg in installed {
         let key = keg.store_key.as_str();
-        if keg.name.starts_with("cask:") && !disk_store_set.contains(key) {
+        let may_bypass_store = keg.name.starts_with("cask:") || is_source_build_key(key);
+        if may_bypass_store && !disk_store_set.contains(key) {
             continue;
         }
         *map.entry(key).or_insert(0) += 1;
@@ -409,7 +415,7 @@ mod tests {
     use crate::network::api::ApiClient;
     use crate::storage::blob::BlobCache;
     use crate::storage::db::Database;
-    use crate::storage::store::Store;
+    use crate::storage::store::{Store, source_build_key};
     use crate::{Installer, Linker};
 
     use super::{LinkDrift, LinkDriftKind};
@@ -546,6 +552,56 @@ mod tests {
         assert!(installer.db.list_store_refs().unwrap().is_empty());
         let report = installer.doctor().unwrap();
         assert!(report.stale_store_refs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn formula_built_from_source_is_healthy_ref_wise() {
+        let server = MockServer::start().await;
+        let tmp = TempDir::new().unwrap();
+        let mut installer = make_installer(&tmp, &server);
+
+        let tx = installer.db.transaction().unwrap();
+        tx.record_source_install_with_dependencies(
+            "example/tap/tool",
+            "1.0.0",
+            &source_build_key("tool", "1.0.0"),
+            true,
+            &[],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        fs::create_dir_all(installer.keg_path("tool", "1.0.0")).unwrap();
+
+        assert!(installer.db.list_store_refs().unwrap().is_empty());
+        let report = installer.doctor().unwrap();
+        assert!(report.is_healthy(), "{report:?}");
+    }
+
+    #[tokio::test]
+    async fn repair_drops_legacy_source_build_store_ref() {
+        let server = MockServer::start().await;
+        let tmp = TempDir::new().unwrap();
+        let mut installer = make_installer(&tmp, &server);
+
+        // Older installs took a store ref for every source build, and repair
+        // used to write the same ref straight back.
+        record(
+            &mut installer,
+            "example/tap/tool",
+            &source_build_key("tool", "1.0.0"),
+        );
+        fs::create_dir_all(installer.keg_path("tool", "1.0.0")).unwrap();
+
+        let report = installer.doctor().unwrap();
+        assert_eq!(report.stale_store_refs.len(), 1);
+        assert!(!report.stale_store_refs[0].referenced_by_any_keg);
+
+        installer.repair(&report).unwrap();
+
+        assert!(installer.db.list_store_refs().unwrap().is_empty());
+        assert!(installer.db.get_installed("example/tap/tool").is_some());
+        let report = installer.doctor().unwrap();
+        assert!(report.is_healthy(), "{report:?}");
     }
 
     #[tokio::test]

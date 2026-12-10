@@ -297,7 +297,7 @@ fn installed_keg_fields(keg: &InstalledKeg) -> InstalledKegFields {
     InstalledKegFields {
         name: keg.name.clone(),
         version: keg.version.clone(),
-        store_key: keg.store_key[..12].to_string(),
+        store_key: crate::utils::short_store_key(&keg.store_key).to_string(),
         installed: format_timestamp(keg.installed_at),
     }
 }

@@ -5,6 +5,7 @@ use brew_core::{BuildPlan, Error, formula_token};
 use tracing::warn;
 
 use crate::progress::InstallProgress;
+use crate::storage::store::source_build_key;
 
 use super::{Installer, LinkFormulaRequest, LinkOutcome, PlannedInstall, dependency_cellar_path};
 
@@ -94,7 +95,7 @@ impl Installer {
             name: formula_name.clone(),
         });
 
-        let store_key = format!("source:{formula_name}:{version}");
+        let store_key = source_build_key(formula_name, &version);
 
         if let Some(previous_keg_path) = previous_keg_path.as_ref() {
             let _ = self.linker.unlink_keg(previous_keg_path);
@@ -105,7 +106,7 @@ impl Installer {
             Self::cleanup_materialized(&self.cellar, formula_name, &version);
         })?;
 
-        if let Err(e) = tx.record_formula_install_with_dependencies(
+        if let Err(e) = tx.record_source_install_with_dependencies(
             install_name,
             &version,
             &store_key,

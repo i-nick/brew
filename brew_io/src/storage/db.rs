@@ -516,6 +516,27 @@ impl<'a> InstallTransaction<'a> {
         )
     }
 
+    /// Record a formula built from source. `store_key` is saved (it names the
+    /// build), but no store ref is taken: a source build goes straight into
+    /// the Cellar and never has a store entry.
+    pub fn record_source_install_with_dependencies(
+        &self,
+        name: &str,
+        version: &str,
+        store_key: &str,
+        requested: bool,
+        dependencies: &[String],
+    ) -> Result<(), Error> {
+        self.record_install_inner(
+            name,
+            version,
+            store_key,
+            requested,
+            Some(dependencies),
+            false,
+        )
+    }
+
     fn record_install_inner(
         &self,
         name: &str,
@@ -1128,6 +1149,59 @@ mod tests {
         assert_eq!(db.get_store_refcount("old_sha"), 0);
         assert_eq!(db.get_store_refcount("new_sha"), 0);
         assert_eq!(db.get_unreferenced_store_keys().unwrap(), vec!["old_sha"]);
+    }
+
+    #[test]
+    fn source_install_takes_no_store_ref() {
+        let mut db = Database::in_memory().unwrap();
+
+        {
+            let tx = db.transaction().unwrap();
+            tx.record_source_install_with_dependencies(
+                "example/tap/tool",
+                "1.0.0",
+                "source:tool:1.0.0",
+                true,
+                &["zlib".to_string()],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+
+        let keg = db.get_installed("example/tap/tool").unwrap();
+        assert_eq!(keg.store_key, "source:tool:1.0.0");
+        assert!(db.list_store_refs().unwrap().is_empty());
+    }
+
+    #[test]
+    fn source_rebuild_over_a_bottle_releases_the_bottle_store_ref() {
+        let mut db = Database::in_memory().unwrap();
+
+        {
+            let tx = db.transaction().unwrap();
+            tx.record_formula_install_with_dependencies("tool", "1.0.0", "bottle_sha", true, &[])
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        {
+            let tx = db.transaction().unwrap();
+            tx.record_source_install_with_dependencies(
+                "tool",
+                "1.0.0",
+                "source:tool:1.0.0",
+                true,
+                &[],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+
+        assert_eq!(db.get_store_refcount("bottle_sha"), 0);
+        assert_eq!(db.get_store_refcount("source:tool:1.0.0"), 0);
+        assert_eq!(
+            db.get_unreferenced_store_keys().unwrap(),
+            vec!["bottle_sha"]
+        );
     }
 
     #[test]

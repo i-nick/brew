@@ -4,6 +4,7 @@ use brew_core::{Error, select_bottle};
 
 use crate::installer::cask::resolve_cask;
 use crate::storage::db::InstalledKeg;
+use crate::storage::store::is_source_build_key;
 
 use super::{Installer, OutdatedPackage};
 
@@ -33,7 +34,7 @@ impl Installer {
     ) -> Result<Option<OutdatedPackage>, Error> {
         let name = &installed.name;
         let formula = self.api_client.get_formula(name).await?;
-        let is_source = installed.store_key.starts_with("source:");
+        let is_source = is_source_build_key(&installed.store_key);
 
         if is_source {
             let current_version = formula.effective_version();
@@ -141,7 +142,7 @@ impl Installer {
                 bulk_map.remove(&keg.name).unwrap()
             };
 
-            let is_source = keg.store_key.starts_with("source:");
+            let is_source = is_source_build_key(&keg.store_key);
 
             if is_source {
                 let current_version = formula.effective_version();

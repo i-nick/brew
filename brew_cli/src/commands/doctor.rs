@@ -2,6 +2,7 @@ use brew_io::LinkDriftKind;
 use console::style;
 
 use crate::ui::StdUi;
+use crate::utils::short_store_key;
 
 pub async fn execute(
     installer: &mut brew_io::Installer,
@@ -40,7 +41,7 @@ pub async fn execute(
     for key in &report.orphaned_store_entries {
         ui.warn(format!(
             "Orphaned store entry: {} (no DB reference)",
-            &key[..key.len().min(12)]
+            short_store_key(key)
         ))
         .map_err(ui_error)?;
     }
@@ -55,7 +56,7 @@ pub async fn execute(
         };
         ui.warn(format!(
             "Stale store ref: {} (refcount={}, {})",
-            &stale.store_key[..stale.store_key.len().min(12)],
+            short_store_key(&stale.store_key),
             stale.refcount,
             status
         ))

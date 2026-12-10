@@ -11,7 +11,11 @@ pub fn execute(installer: &mut brew_io::Installer) -> Result<(), brew_core::Erro
         println!("No unreferenced store entries to remove.");
     } else {
         for key in &removed {
-            println!("    {} Removed {}", style("✓").green(), &key[..12]);
+            println!(
+                "    {} Removed {}",
+                style("✓").green(),
+                crate::utils::short_store_key(key)
+            );
         }
         println!(
             "{} Removed {} store entries",

@@ -157,6 +157,17 @@ pub async fn suggest_missing_formula_matches(
     false
 }
 
+/// How a store key is shown to the user. Bottle and cask keys are sha256
+/// digests, cut to 12 characters like a git hash. Any other key, such as a
+/// source build's `source:<formula>:<version>`, only makes sense in full.
+pub fn short_store_key(key: &str) -> &str {
+    if key.len() > 12 && key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        &key[..12]
+    } else {
+        key
+    }
+}
+
 pub fn get_root_path(cli_root: Option<PathBuf>) -> PathBuf {
     if let Some(root) = cli_root {
         return root;
@@ -180,6 +191,18 @@ mod tests {
     use tempfile::TempDir;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn short_store_key_shortens_digests_only() {
+        let digest = "0123456789abcdef".repeat(4);
+        assert_eq!(super::short_store_key(&digest), "0123456789ab");
+        assert_eq!(
+            super::short_store_key("source:cargo-lambda:1.9.2"),
+            "source:cargo-lambda:1.9.2"
+        );
+        assert_eq!(super::short_store_key("abc"), "abc");
+        assert_eq!(super::short_store_key(""), "");
+    }
 
     use super::{
         as_cask_name, format_formula_suggestions, normalize_formula_name,

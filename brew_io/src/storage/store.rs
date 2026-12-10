@@ -5,6 +5,19 @@ use std::path::{Path, PathBuf};
 use crate::extraction::extract::extract_archive;
 use brew_core::Error;
 
+const SOURCE_BUILD_KEY_PREFIX: &str = "source:";
+
+/// The store key recorded for a formula built from source. It only names the
+/// build: a source build goes straight into the Cellar, so no store entry ever
+/// exists under this key and the keg holds no store ref.
+pub fn source_build_key(formula: &str, version: &str) -> String {
+    format!("{SOURCE_BUILD_KEY_PREFIX}{formula}:{version}")
+}
+
+pub fn is_source_build_key(store_key: &str) -> bool {
+    store_key.starts_with(SOURCE_BUILD_KEY_PREFIX)
+}
+
 pub struct Store {
     store_dir: PathBuf,
     locks_dir: PathBuf,
