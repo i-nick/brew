@@ -131,10 +131,10 @@ impl Formula {
         }
     }
 
+    /// Whether the formula declares itself keg-only. A versioned name such as
+    /// `openssl@4` or `python@3.15` is not keg-only by itself: Homebrew links
+    /// those unless the formula says `keg_only :versioned_formula`.
     pub fn is_keg_only(&self) -> bool {
-        if self.name.contains('@') {
-            return true;
-        }
         !matches!(self.keg_only, KegOnly::No)
     }
 
@@ -278,17 +278,35 @@ mod tests {
     }
 
     #[test]
-    fn versioned_formula_is_keg_only() {
+    fn versioned_name_alone_is_not_keg_only() {
+        // Homebrew links versioned formulae such as openssl@4 and python@3.15.
         let json = r#"{
-            "name": "postgresql@15",
-            "versions": { "stable": "15.8" },
+            "name": "openssl@4",
+            "versions": { "stable": "4.1.0" },
             "dependencies": [],
+            "keg_only": false,
             "bottle": { "stable": { "files": {
                 "arm64_golden_gate": { "url": "https://x.com/a.tar.gz", "sha256": "aa" }
             }}}
         }"#;
         let formula: Formula = serde_json::from_str(json).unwrap();
         assert_eq!(formula.keg_only, KegOnly::No);
+        assert!(!formula.is_keg_only());
+    }
+
+    #[test]
+    fn versioned_formula_declared_keg_only_is_keg_only() {
+        let json = r#"{
+            "name": "postgresql@15",
+            "versions": { "stable": "15.8" },
+            "dependencies": [],
+            "keg_only": true,
+            "keg_only_reason": { "reason": ":versioned_formula", "explanation": "" },
+            "bottle": { "stable": { "files": {
+                "arm64_golden_gate": { "url": "https://x.com/a.tar.gz", "sha256": "aa" }
+            }}}
+        }"#;
+        let formula: Formula = serde_json::from_str(json).unwrap();
         assert!(formula.is_keg_only());
     }
 

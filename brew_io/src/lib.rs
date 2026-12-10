@@ -17,8 +17,8 @@ pub use cellar::{Cellar, LinkedFile, Linker, MaterializedKeg};
 pub use extraction::extract_tarball;
 pub use installer::{
     CleanupCandidate, CleanupResult, DiagnosticReport, ExecuteResult, InstallPlan, Installer,
-    IsolatedLinkReason, LinkOutcome, OutdatedPackage, PrefetchFailure, RepairSummary,
-    create_installer,
+    IsolatedLinkReason, LinkDrift, LinkDriftKind, LinkOutcome, OutdatedPackage, PrefetchFailure,
+    RepairSummary, create_installer,
 };
 pub use network::{
     ApiCache, ApiClient, DEFAULT_DOWNLOAD_JOBS, DownloadOutcome, DownloadProgressCallback,

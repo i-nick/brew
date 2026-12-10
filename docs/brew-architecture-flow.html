@@ -411,9 +411,9 @@ flowchart LR
             <tr><td><code>$BREW_ROOT/cache</code></td><td>API response cache and SHA-addressed downloaded blobs.</td></tr>
             <tr><td><code>$BREW_ROOT/store</code></td><td>Extracted content-addressed store entries keyed by bottle SHA or source key.</td></tr>
             <tr><td><code>$BREW_ROOT/Cellar/name/version</code></td><td>Materialized keg tree. Formula-private files live here.</td></tr>
-            <tr><td><code>$BREW_PREFIX/bin</code></td><td>User-facing executable symlinks. Keg-only executables are still exposed here when non-conflicting.</td></tr>
+            <tr><td><code>$BREW_PREFIX/bin</code></td><td>User-facing executable symlinks. A keg-only formula's executables are exposed here only when it was installed by name, and only when non-conflicting; keg-only dependencies add nothing here.</td></tr>
             <tr><td><code>$BREW_PREFIX/opt/name</code></td><td>Stable active-keg pointer for dependency lookup and runtime paths.</td></tr>
-            <tr><td><code>$BREW_PREFIX/isolated/name</code></td><td>Private support namespace for keg-only or conflicted formula files.</td></tr>
+            <tr><td><code>$BREW_PREFIX/isolated/name</code></td><td>Private support namespace for keg-only or conflicted formula files, including the executables of keg-only dependencies.</td></tr>
             <tr><td><code>~/Applications/*.app</code></td><td>Default cask app target on macOS. Existing app bundles are overwritten by default.</td></tr>
           </tbody>
         </table>
@@ -530,8 +530,11 @@ flowchart TD
   Begin["Keg materialized in Cellar"] --> NoLink{"--no-link?"}
   NoLink -- "yes" --> NoPublic["Record install only<br/>no shared or isolated links"]
   NoLink -- "no" --> Opt["Create or update prefix/opt/name"]
-  Opt --> KegOnly{"Formula is keg-only?"}
-  KegOnly -- "yes" --> Iso["Link support files into prefix/isolated/name<br/>link non-conflicting bin entries into prefix/bin"]
+  Opt --> KegOnly{"Formula declares keg_only?<br/>an @ in the name alone does not count"}
+  KegOnly -- "yes" --> ByName{"Installed by name?<br/>sticky across upgrades"}
+  ByName -- "yes" --> Iso["Link support files into prefix/isolated/name<br/>link non-conflicting bin entries into prefix/bin"]
+  ByName -- "no" --> IsoDep["Link everything, bin included, into prefix/isolated/name<br/>nothing added to prefix/bin"]
+  IsoDep --> IsoOk
   KegOnly -- "no" --> Shared["Try shared recursive link<br/>bin, lib, include, share, etc"]
   Shared --> Conflict{"Shared conflict?"}
   Conflict -- "no" --> SharedOk["LinkOutcome::Shared<br/>record shared files"]
@@ -583,7 +586,7 @@ flowchart LR
     Bin["bin/tool -> Cellar/name/version/bin/tool"]
     Opt["opt/name -> Cellar/name/version"]
     SharedLib["lib, include, share, etc<br/>shared safe symlinks"]
-    Isolated["isolated/name/{lib,libexec,include,share,etc}<br/>private support symlinks"]
+    Isolated["isolated/name/{lib,libexec,include,share,etc}<br/>private support symlinks<br/>plus bin for keg-only dependencies"]
   end
 
   subgraph External["External cask locations"]

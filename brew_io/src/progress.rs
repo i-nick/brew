@@ -24,7 +24,8 @@ pub enum InstallProgress {
     LinkCompleted { name: String },
     /// Package was linked into an isolated per-formula prefix.
     LinkIsolated { name: String, prefix: String },
-    /// Linking skipped (keg-only or conflict)
+    /// Keg-only dependency: linked into its isolated prefix only, so none of
+    /// its executables were added to the brew bin directory.
     LinkSkipped { name: String, reason: String },
     /// Installation completed for a package (final state)
     InstallCompleted { name: String },

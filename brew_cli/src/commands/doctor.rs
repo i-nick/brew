@@ -1,8 +1,9 @@
+use brew_io::LinkDriftKind;
 use console::style;
 
 use crate::ui::StdUi;
 
-pub fn execute(
+pub async fn execute(
     installer: &mut brew_io::Installer,
     repair: bool,
     ui: &mut StdUi,
@@ -10,8 +11,9 @@ pub fn execute(
     ui.heading("Running diagnostics...").map_err(ui_error)?;
 
     let report = installer.doctor()?;
+    let link_drift = installer.link_drift().await?;
 
-    if report.is_healthy() {
+    if report.is_healthy() && link_drift.is_empty() {
         ui.println(format!("    {} No issues found", style("✓").green()))
             .map_err(ui_error)?;
         return Ok(());
@@ -73,12 +75,29 @@ pub fn execute(
         .map_err(ui_error)?;
     }
 
+    for drift in &link_drift {
+        match drift.kind {
+            LinkDriftKind::ExposedDependency { executables } => ui.warn(format!(
+                "Exposed keg-only dependency: {} ({} {} in the brew bin directory)",
+                drift.name,
+                executables,
+                pluralize("executable", executables)
+            )),
+            LinkDriftKind::NeedlesslyIsolated => ui.warn(format!(
+                "Isolated formula: {} (not keg-only, nothing conflicts with linking it)",
+                drift.name
+            )),
+        }
+        .map_err(ui_error)?;
+    }
+
     let issue_count = report.orphaned_cellar_kegs.len()
         + report.missing_cellar_kegs.len()
         + report.orphaned_store_entries.len()
         + report.stale_store_refs.len()
         + report.broken_symlinks.len()
-        + usize::from(report.stale_keg_file_records > 0);
+        + usize::from(report.stale_keg_file_records > 0)
+        + link_drift.len();
 
     ui.blank_line().map_err(ui_error)?;
     ui.heading(format!(
@@ -151,12 +170,24 @@ pub fn execute(
         .map_err(ui_error)?;
     }
 
+    let drifted: Vec<String> = link_drift.into_iter().map(|drift| drift.name).collect();
+    let relinked = installer.relink(&drifted).await?;
+    if relinked > 0 {
+        ui.bullet(format!(
+            "Relinked {} {}",
+            relinked,
+            pluralize("formula", relinked)
+        ))
+        .map_err(ui_error)?;
+    }
+
+    let total_fixes = summary.total_fixes() + relinked;
     ui.blank_line().map_err(ui_error)?;
     ui.println(format!(
         "    {} Applied {} {}",
         style("✓").green(),
-        summary.total_fixes(),
-        pluralize("fix", summary.total_fixes())
+        total_fixes,
+        pluralize("fix", total_fixes)
     ))
     .map_err(ui_error)?;
 
@@ -173,6 +204,8 @@ fn pluralize(word: &str, count: usize) -> &str {
             "ref" => "refs",
             "entry" => "entries",
             "symlink" => "symlinks",
+            "executable" => "executables",
+            "formula" => "formulae",
             "fix" => "fixes",
             "issue" => "issues",
             _ => word,

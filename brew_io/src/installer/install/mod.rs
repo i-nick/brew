@@ -162,6 +162,18 @@ impl Installer {
         Ok(resolved)
     }
 
+    /// Takes the lock that serializes changes to the cellar and its links. It
+    /// is released when the returned file is dropped.
+    pub(super) fn lock_installs(&self) -> Result<File, Error> {
+        let lock_path = self.locks_dir.join("install.lock");
+        let lock_file =
+            File::create(&lock_path).map_err(Error::store("failed to create install lock"))?;
+        lock_file
+            .lock()
+            .map_err(Error::store("failed to acquire install lock"))?;
+        Ok(lock_file)
+    }
+
     pub fn api_client(&self) -> &ApiClient {
         &self.api_client
     }
@@ -180,13 +192,7 @@ impl Installer {
         link: bool,
         progress: Option<Arc<ProgressCallback>>,
     ) -> Result<ExecuteResult, Error> {
-        let lock_path = self.locks_dir.join("install.lock");
-        let lock_file =
-            File::create(&lock_path).map_err(Error::store("failed to create install lock"))?;
-        lock_file
-            .lock()
-            .map_err(Error::store("failed to acquire install lock"))?;
-        let _lock = lock_file;
+        let _lock = self.lock_installs()?;
 
         let report = |event: InstallProgress| {
             if let Some(ref cb) = progress {
@@ -843,9 +849,71 @@ mod tests {
         assert!(prefix.join("bin/rustup").exists());
         assert!(prefix.join("bin/rustup-init").exists());
 
+        // An upgrade plans the formula as unrequested; it was installed by
+        // name, so its executables must survive.
+        installer
+            .install_preserving_request_status(&["rustup".to_string()], true)
+            .await
+            .unwrap();
+        assert!(prefix.join("bin/rustup").exists());
+        assert!(prefix.join("bin/rustup-init").exists());
+
         installer.uninstall("rustup", false).unwrap();
         assert!(!prefix.join("bin/rustup").exists());
         assert!(!prefix.join("bin/rustup-init").exists());
+    }
+
+    #[tokio::test]
+    async fn versioned_formula_without_keg_only_links_into_shared_prefix() {
+        let mock_server = MockServer::start().await;
+        let tmp = TempDir::new().unwrap();
+
+        let bottle = create_bottle_tarball("openssl@4");
+        let bottle_sha = sha256_hex(&bottle);
+        let tag = get_test_bottle_tag();
+        let bottle_url = format!(
+            "{}/bottles/openssl@4-1.0.0.{}.bottle.tar.gz",
+            mock_server.uri(),
+            tag
+        );
+
+        Mock::given(method("GET"))
+            .and(path("/formula/openssl@4.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(formula_json(
+                "openssl@4",
+                "1.0.0",
+                &bottle_url,
+                &bottle_sha,
+                r#""keg_only": false,"#,
+            )))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/bottles/openssl@4-1.0.0.{}.bottle.tar.gz",
+                tag
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(bottle))
+            .mount(&mock_server)
+            .await;
+
+        let root = tmp.path().join("brew");
+        let prefix = tmp.path().join("homebrew");
+        let mut installer = make_installer(&root, &prefix, &mock_server);
+
+        let plan = installer.plan(&["openssl@4".to_string()]).await.unwrap();
+        let result = installer.execute(plan, true).await.unwrap();
+
+        assert_eq!(
+            result.links,
+            vec![LinkOutcome::Shared {
+                name: "openssl@4".to_string()
+            }]
+        );
+        assert!(prefix.join("bin/openssl@4").exists());
+        assert!(!prefix.join("isolated/openssl@4").exists());
+        assert!(installer.is_linked("openssl@4").unwrap());
+        assert!(!installer.is_isolated_linked("openssl@4").unwrap());
     }
 
     #[tokio::test]
@@ -1210,11 +1278,22 @@ mod tests {
         assert_eq!(requested.len(), 1);
         assert_eq!(requested[0].name, "mainpkg");
 
+        // A keg-only dependency adds nothing to PATH; dependents reach it
+        // through opt/.
+        assert!(prefix.join("bin/mainpkg").exists());
+        assert!(!prefix.join("bin/deplib").exists());
+        assert!(prefix.join("isolated/deplib/bin/deplib").exists());
+        assert!(prefix.join("opt/deplib/bin/deplib").exists());
+
         installer
             .install(&["deplib".to_string()], true)
             .await
             .unwrap();
         assert!(installer.db.get_installed("deplib").unwrap().requested);
+
+        // Installed by name, its executables are exposed.
+        assert!(prefix.join("bin/deplib").exists());
+        assert!(!prefix.join("isolated/deplib/bin").exists());
     }
 
     #[tokio::test]

@@ -238,7 +238,18 @@ impl Linker {
         Ok(linked)
     }
 
-    pub fn link_keg_isolated(&self, name: &str, keg_path: &Path) -> Result<IsolatedLink, Error> {
+    /// Links a keg into its own prefix under `isolated/<name>` instead of the
+    /// shared prefix.
+    ///
+    /// With `expose_executables` its `bin/` entries go into the brew bin
+    /// directory, skipping names that are already taken. Without it they stay
+    /// inside the isolated prefix, so the keg adds nothing to the user's PATH.
+    pub fn link_keg_isolated(
+        &self,
+        name: &str,
+        keg_path: &Path,
+        expose_executables: bool,
+    ) -> Result<IsolatedLink, Error> {
         let isolated_prefix = self.isolated_prefix(name);
         if isolated_prefix.symlink_metadata().is_ok() {
             if isolated_prefix.is_dir() && !isolated_prefix.is_symlink() {
@@ -258,7 +269,7 @@ impl Linker {
                 continue;
             }
 
-            if *dir_name == "bin" {
+            if *dir_name == "bin" && expose_executables {
                 linked.extend(Self::link_bin_recursive_skip_conflicts(
                     &src_dir,
                     &self.bin_dir,
@@ -883,17 +894,47 @@ mod tests {
 
         assert!(linker.link_keg(&beta).is_err());
 
-        let linked = linker.link_keg_isolated("beta", &beta).unwrap();
+        let linked = linker.link_keg_isolated("beta", &beta, true).unwrap();
         assert_eq!(linked.linked_files.len(), 1);
         assert_eq!(linked.bin_conflicts.len(), 1);
         assert!(prefix.join("bin/beta").exists());
         assert!(prefix.join("bin/alpha").exists());
 
         fs::remove_file(beta_bin.join("alpha")).unwrap();
-        let linked = linker.link_keg_isolated("beta", &beta).unwrap();
+        let linked = linker.link_keg_isolated("beta", &beta, true).unwrap();
         assert_eq!(linked.linked_files.len(), 1);
         assert!(linked.bin_conflicts.is_empty());
         assert!(prefix.join("bin/beta").exists());
+    }
+
+    #[test]
+    fn isolated_link_keeps_executables_off_path_unless_exposed() {
+        let tmp = TempDir::new().unwrap();
+        let prefix = tmp.path();
+        let linker = Linker::new(prefix).unwrap();
+
+        let keg = prefix.join("cellar/llvm@22/22.1.8");
+        fs::create_dir_all(keg.join("bin")).unwrap();
+        fs::create_dir_all(keg.join("lib")).unwrap();
+        fs::write(keg.join("bin/clang"), b"clang").unwrap();
+        fs::write(keg.join("lib/libLLVM.dylib"), b"lib").unwrap();
+
+        let linked = linker.link_keg_isolated("llvm@22", &keg, false).unwrap();
+        assert!(linked.bin_conflicts.is_empty());
+        assert!(!prefix.join("bin/clang").exists());
+        assert!(prefix.join("isolated/llvm@22/bin/clang").exists());
+        assert!(prefix.join("isolated/llvm@22/lib/libLLVM.dylib").exists());
+        assert!(
+            linked
+                .linked_files
+                .iter()
+                .all(|file| file.link_path.starts_with(prefix.join("isolated")))
+        );
+
+        let linked = linker.link_keg_isolated("llvm@22", &keg, true).unwrap();
+        assert!(linked.bin_conflicts.is_empty());
+        assert!(prefix.join("bin/clang").exists());
+        assert!(!prefix.join("isolated/llvm@22/bin").exists());
     }
 
     #[test]

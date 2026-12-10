@@ -250,13 +250,32 @@ impl Installer {
 
         if formula.is_keg_only() {
             let reason = keg_only_reason(formula);
-            let isolated_link = self.linker.link_keg_isolated(install_name, keg_path)?;
+            // Only a formula the user installed by name puts its executables on
+            // PATH. A keg-only dependency (llvm for zig, sqlite for python) must
+            // not take over `clang` or `sqlite3`; its dependents load it through
+            // `opt/<name>`. The database flag is sticky, so an upgrade, which is
+            // planned as unrequested, keeps the executables of such a formula.
+            let expose_executables = requested
+                || self
+                    .db
+                    .get_installed(install_name)
+                    .is_some_and(|keg| keg.requested);
+            let isolated_link =
+                self.linker
+                    .link_keg_isolated(install_name, keg_path, expose_executables)?;
             self.record_linked_files(install_name, version, &isolated_link.linked_files);
             let prefix = self.linker.isolated_prefix(install_name);
-            report(InstallProgress::LinkIsolated {
-                name: formula_name.clone(),
-                prefix: prefix.display().to_string(),
-            });
+            if expose_executables {
+                report(InstallProgress::LinkIsolated {
+                    name: formula_name.clone(),
+                    prefix: prefix.display().to_string(),
+                });
+            } else {
+                report(InstallProgress::LinkSkipped {
+                    name: formula_name.clone(),
+                    reason: reason.clone(),
+                });
+            }
             return Ok(Some(LinkOutcome::Isolated {
                 name: install_name.to_string(),
                 prefix,
@@ -277,7 +296,9 @@ impl Installer {
                 }))
             }
             Err(Error::LinkConflict { conflicts: _ }) => {
-                let isolated_link = self.linker.link_keg_isolated(install_name, keg_path)?;
+                let isolated_link = self
+                    .linker
+                    .link_keg_isolated(install_name, keg_path, true)?;
                 self.record_linked_files(install_name, version, &isolated_link.linked_files);
                 let prefix = self.linker.isolated_prefix(install_name);
                 report(InstallProgress::LinkIsolated {

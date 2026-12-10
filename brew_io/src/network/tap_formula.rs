@@ -1,5 +1,5 @@
 use brew_core::formula::{
-    Bottle, BottleFile, BottleStable, FormulaUrls, KegOnly, SourceUrl, Versions,
+    Bottle, BottleFile, BottleStable, FormulaUrls, KegOnly, KegOnlyReason, SourceUrl, Versions,
 };
 use brew_core::{Error, Formula};
 use regex::Regex;
@@ -27,6 +27,12 @@ static REVISION_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static DEPENDS_ON_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?m)^\s*depends_on\s+["']([^"']+)["'](.*)$"#).expect("DEPENDS_ON_RE must compile")
+});
+// `keg_only :versioned_formula`, `keg_only :shadowed_by_macos, "why"` or
+// `keg_only "why"`. The reason is optional so heredoc forms still match.
+static KEG_ONLY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"^\s*keg_only\b(?:\s+(?::(\w+)|["']([^"']*)["']))?(?:\s*,\s*["']([^"']*)["'])?"#)
+        .expect("KEG_ONLY_RE must compile")
 });
 static SOURCE_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?m)^\s*url\s+["']([^"']+)["']"#).expect("SOURCE_URL_RE must compile")
@@ -359,6 +365,7 @@ pub fn parse_tap_formula_ruby(spec: &TapFormulaRef, source: &str) -> Result<Form
     let revision = parse_revision(&source).unwrap_or(0);
     let dependencies = parse_runtime_dependencies(&source);
     let build_dependencies = parse_build_dependencies(&source);
+    let (keg_only, keg_only_reason) = parse_keg_only(&source);
     let parsed_source_url = parse_source_url(&source);
     let bottle = parse_bottle(spec, &source, &stable, revision);
 
@@ -389,8 +396,8 @@ pub fn parse_tap_formula_ruby(spec: &TapFormulaRef, source: &str) -> Result<Form
         dependencies,
         bottle: bottle.unwrap_or_else(empty_bottle),
         revision,
-        keg_only: KegOnly::default(),
-        keg_only_reason: None,
+        keg_only,
+        keg_only_reason,
         build_dependencies,
         urls: source_url.map(|stable| FormulaUrls {
             stable: Some(stable),
@@ -486,6 +493,40 @@ fn parse_build_dependencies(source: &str) -> Vec<String> {
     deps.sort_unstable();
     deps.dedup();
     deps
+}
+
+/// Reads the formula's top-level `keg_only` declaration. Tap formulae have no
+/// API JSON, so this is the only place their keg-only status comes from.
+fn parse_keg_only(source: &str) -> (KegOnly, Option<KegOnlyReason>) {
+    let body = extract_formula_class_body(source).unwrap_or(source);
+    let mut depth = 0usize;
+
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if depth == 0
+            && let Some(cap) = KEG_ONLY_RE.captures(trimmed)
+        {
+            let reason = match (cap.get(1), cap.get(2)) {
+                (Some(symbol), _) => format!(":{}", symbol.as_str()),
+                (None, Some(text)) => text.as_str().to_string(),
+                (None, None) => String::new(),
+            };
+            let explanation = cap
+                .get(3)
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_default();
+            return (
+                KegOnly::Yes,
+                Some(KegOnlyReason {
+                    reason,
+                    explanation,
+                }),
+            );
+        }
+        update_depth(&mut depth, trimmed);
+    }
+
+    (KegOnly::No, None)
 }
 
 enum ParsedSourceUrl {
@@ -1409,5 +1450,77 @@ end
             stable.checksum.as_deref(),
             Some("85e1bc78ab45bdc5f82a7bac3929e37d072834a584d22583a2498dc67bb624cd")
         );
+    }
+
+    fn parse_keg_only_fixture(name: &str, keg_only_line: &str) -> Formula {
+        let spec = TapFormulaRef {
+            owner: "acme".to_string(),
+            repo: "tap".to_string(),
+            formula: name.to_string(),
+        };
+        let rb = format!(
+            r#"
+class Widget < Formula
+  version "1.0.0"
+  url "https://example.com/widget-1.0.0.tar.gz"
+  sha256 "ff39f6ef2b4ca2d7d766f2802520b023986a5d6dbcd59fba685a9e5bacf41993"
+  {keg_only_line}
+
+  def install
+    keg_only "not a declaration"
+  end
+end
+"#
+        );
+        parse_tap_formula_ruby(&spec, &rb).unwrap()
+    }
+
+    #[test]
+    fn tap_formula_without_keg_only_is_linked_even_when_versioned() {
+        let formula = parse_keg_only_fixture("widget@1", "");
+        assert_eq!(formula.keg_only, KegOnly::No);
+        assert!(formula.keg_only_reason.is_none());
+        assert!(!formula.is_keg_only());
+    }
+
+    #[test]
+    fn parses_keg_only_symbol_reason() {
+        let formula = parse_keg_only_fixture("widget@1", "keg_only :versioned_formula");
+        assert!(formula.is_keg_only());
+        let reason = formula.keg_only_reason.unwrap();
+        assert_eq!(reason.reason, ":versioned_formula");
+        assert!(reason.explanation.is_empty());
+    }
+
+    #[test]
+    fn parses_keg_only_symbol_reason_with_explanation() {
+        let formula = parse_keg_only_fixture(
+            "widget",
+            r#"keg_only :shadowed_by_macos, "macOS provides BSD libedit""#,
+        );
+        assert!(formula.is_keg_only());
+        let reason = formula.keg_only_reason.unwrap();
+        assert_eq!(reason.reason, ":shadowed_by_macos");
+        assert_eq!(reason.explanation, "macOS provides BSD libedit");
+        assert!(reason.is_macos_specific());
+    }
+
+    #[test]
+    fn parses_keg_only_string_reason() {
+        let formula = parse_keg_only_fixture("widget", r#"keg_only "it conflicts with gadget""#);
+        assert!(formula.is_keg_only());
+        assert_eq!(
+            formula.keg_only_reason.unwrap().reason,
+            "it conflicts with gadget"
+        );
+    }
+
+    #[test]
+    fn keg_only_inside_non_matching_platform_block_is_ignored() {
+        let formula = parse_keg_only_fixture(
+            "widget",
+            "on_linux do\n    keg_only \"only on linux\"\n  end",
+        );
+        assert!(!formula.is_keg_only());
     }
 }

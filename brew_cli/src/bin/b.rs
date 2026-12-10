@@ -336,7 +336,9 @@ async fn run(cli: Cli) -> Result<(), brew_core::Error> {
         Commands::Cleanup { dry_run } => {
             commands::cleanup::execute(&mut installer, dry_run, &mut ui).await
         }
-        Commands::Doctor { repair } => commands::doctor::execute(&mut installer, repair, &mut ui),
+        Commands::Doctor { repair } => {
+            commands::doctor::execute(&mut installer, repair, &mut ui).await
+        }
         Commands::List { .. }
         | Commands::Info { .. }
         | Commands::Deps { .. }
