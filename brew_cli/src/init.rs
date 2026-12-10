@@ -169,6 +169,12 @@ pub fn run_init(
         }
     }
 
+    // `list`, `info` and the other queries open the database read-only and never
+    // create it, so an initialized installation has to come with one.
+    brew_io::Database::open(&root.join("db/brew.sqlite3")).map_err(|e| {
+        InitError::Message(format!("Failed to create the installation database: {e}"))
+    })?;
+
     add_to_path(prefix, &brew_bin, root, no_modify_path, ui)?;
 
     ui.heading("Initialization complete!")?;
@@ -608,6 +614,41 @@ mod tests {
 
         assert!(user_bin.is_dir());
         assert!(is_writable(&user_bin));
+    }
+
+    #[test]
+    fn run_init_creates_database_for_read_only_queries() {
+        let _lock = env_lock();
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let root = tmp.path().join("root");
+        let prefix = tmp.path().join("prefix");
+
+        fs::create_dir(&home).unwrap();
+
+        unsafe {
+            std::env::set_var("HOME", home.to_str().unwrap());
+            std::env::set_var("SHELL", "/bin/bash");
+        }
+
+        let mut ui = Ui::new();
+        run_init(&root, &prefix, true, &mut ui).unwrap();
+
+        let db_path = root.join("db/brew.sqlite3");
+        let database = brew_io::Database::open_read_only(&db_path).unwrap();
+        assert!(database.list_installed().unwrap().is_empty());
+        drop(database);
+
+        // Initializing again keeps what the database already holds.
+        {
+            let mut database = brew_io::Database::open(&db_path).unwrap();
+            let tx = database.transaction().unwrap();
+            tx.record_install("git", "2.50.0", &"a".repeat(64)).unwrap();
+            tx.commit().unwrap();
+        }
+        run_init(&root, &prefix, true, &mut ui).unwrap();
+        let database = brew_io::Database::open_read_only(&db_path).unwrap();
+        assert_eq!(database.list_installed().unwrap().len(), 1);
     }
 
     #[test]

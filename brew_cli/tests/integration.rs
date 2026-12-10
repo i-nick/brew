@@ -8,6 +8,11 @@ struct TestEnv {
     /// OS temp directory on macOS (`/var/folders/…`) produces paths far too long,
     /// so we create a separate short temp dir in `/tmp` for the prefix.
     prefix_dir: tempfile::TempDir,
+    /// Initializing brew writes its shell setup into the config file under `HOME`
+    /// and creates `HOME/.local/bin`, so every child process gets a throwaway home.
+    /// Without it each run rewrites the brew block in the developer's own
+    /// `~/.zshenv` with this test's temp paths.
+    home: tempfile::TempDir,
 }
 
 impl TestEnv {
@@ -19,11 +24,17 @@ impl TestEnv {
                 .rand_bytes(3)
                 .tempdir_in("/tmp")
                 .expect("failed to create short prefix temp dir"),
+            home: tempfile::TempDir::new().expect("failed to create temp home"),
         }
     }
 
     fn prefix(&self) -> PathBuf {
         self.prefix_dir.path().to_path_buf()
+    }
+
+    /// The file `b init` writes its shell setup to, given the `SHELL` pinned in `b()`.
+    fn shell_config(&self) -> PathBuf {
+        self.home.path().join(".zshrc")
     }
 
     fn b(&self, args: &[&str]) -> Output {
@@ -34,6 +45,11 @@ impl TestEnv {
             // and prevent a host-level BREW_PREFIX from leaking into the test.
             .env("BREW_PREFIX", self.prefix())
             .env("BREW_AUTO_INIT", "true")
+            // zsh reads its config from ZDOTDIR when that is set, ignoring HOME,
+            // so it has to go too; SHELL is pinned so the file is always the same.
+            .env("HOME", self.home.path())
+            .env_remove("ZDOTDIR")
+            .env("SHELL", "/bin/zsh")
             .args(args)
             .output()
             .unwrap_or_else(|_| panic!("failed to execute {b} command"))
@@ -61,6 +77,8 @@ impl TestEnv {
                     std::env::var("PATH").unwrap_or_default()
                 ),
             )
+            // Installed tools read per-user config (~/.curlrc and the like).
+            .env("HOME", self.home.path())
             .args(args)
             .output()
             .unwrap_or_else(|e| panic!("failed to execute {}: {e}", bin_path.display()))
@@ -109,6 +127,45 @@ fn assert_no_installed_symlinks(dir: &std::path::Path) {
             entry.path().display()
         );
     }
+}
+
+/// Guards the harness itself, so it runs without the network and in CI: if the
+/// child's home ever stops being isolated, the shell setup lands in the real one
+/// and this file is missing.
+#[test]
+fn test_init_writes_shell_setup_into_the_test_home() {
+    let t = TestEnv::new();
+
+    assert_success(&t.b(&["init"]), "b init");
+
+    let config = std::fs::read_to_string(t.shell_config())
+        .expect("b init should write its shell setup under the test home");
+    assert!(
+        config.contains(&format!("export BREW_ROOT={}", t.root.path().display())),
+        "shell setup should name the test root: {config}"
+    );
+    assert!(
+        config.contains(&format!("export BREW_PREFIX={}", t.prefix().display())),
+        "shell setup should name the test prefix: {config}"
+    );
+    assert!(t.home.path().join(".local/bin").is_dir());
+}
+
+/// `list` and `info` open the database read-only and never create it, so
+/// `b init` has to leave one behind for them.
+#[test]
+fn test_list_and_info_work_on_a_freshly_initialized_root() {
+    let t = TestEnv::new();
+
+    assert_success(&t.b(&["init"]), "b init");
+
+    let output = t.b(&["list"]);
+    assert_success(&output, "b list (nothing installed)");
+    assert!(output.stdout.is_empty(), "{output:?}");
+
+    let output = t.b(&["info", "jq"]);
+    assert_success(&output, "b info jq (not installed)");
+    assert_stdout_contains(&output, "not installed");
 }
 
 #[test]
@@ -213,28 +270,31 @@ fn test_list_installed_formulas() {
 
     assert_success(&t.b(&["init"]), "b init");
 
+    // Captured output is not a terminal, so `list` prints Homebrew's format:
+    // every installed name on its own line, and nothing when none is installed.
     let output = t.b(&["list"]);
     assert_success(&output, "b list (empty)");
-    assert_stdout_contains(&output, "No formulas installed");
+    assert!(output.stdout.is_empty(), "{output:?}");
 
     assert_success(&t.b(&["install", "jq"]), "b install jq");
 
     let output = t.b(&["list"]);
     assert_success(&output, "b list");
     assert_stdout_contains(&output, "jq");
-    assert_stdout_not_contains(&output, "oniguruma");
-
-    let output = t.b(&["list", "--all"]);
-    assert_success(&output, "b list --all");
-    assert_stdout_contains(&output, "jq");
     assert_stdout_contains(&output, "oniguruma");
+
+    // Only jq was asked for; oniguruma came along as its dependency.
+    let output = t.b(&["leaves", "--installed-on-request"]);
+    assert_success(&output, "b leaves --installed-on-request");
+    assert_stdout_contains(&output, "jq");
+    assert_stdout_not_contains(&output, "oniguruma");
 
     assert_success(&t.b(&["uninstall", "jq"]), "b uninstall jq");
     assert_success(&t.b(&["uninstall", "oniguruma"]), "b uninstall oniguruma");
 
     let output = t.b(&["list"]);
     assert_success(&output, "b list (empty)");
-    assert_stdout_contains(&output, "No formulas installed");
+    assert!(output.stdout.is_empty(), "{output:?}");
 }
 
 #[test]
